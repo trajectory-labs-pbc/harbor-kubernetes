@@ -407,4 +407,5 @@ def fake_environment(
     )
     environment.POLL_INTERVAL_SEC = 0.0
     environment.POLICY_PROBE_INTERVAL_SEC = 0.0
+    environment.API_RETRY_BACKOFF_SEC = 0.0
     return environment

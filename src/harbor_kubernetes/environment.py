@@ -38,7 +38,9 @@ from kubernetes import config as k8s_config
 from kubernetes.config.incluster_config import SERVICE_TOKEN_FILENAME
 from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConfigMerger
 from kubernetes.stream import stream
+from urllib3.exceptions import HTTPError
 
+from harbor_kubernetes._connection_failure import is_connection_failure
 from harbor_kubernetes.network_policy import (
     CILIUM_POLICY_GROUP,
     CILIUM_POLICY_KIND,
@@ -470,6 +472,10 @@ class KubernetesEnvironment(BaseEnvironment):
     # the resource version between the read and replace.
     POLICY_REPLACE_ATTEMPTS: int = 5
     EXEC_READY_ATTEMPTS: int = 60
+    # An API server that is replaced breaks the connections it held. The delay doubles
+    # after each failed attempt, so three attempts wait 1 s and then 2 s.
+    API_REQUEST_ATTEMPTS: int = 3
+    API_RETRY_BACKOFF_SEC: float = 1.0
 
     def __init__(
         self,
@@ -643,6 +649,35 @@ class KubernetesEnvironment(BaseEnvironment):
                 self._connected_apis = await asyncio.to_thread(self._connect)
             return self._connected_apis
 
+    async def _request[**P, T](
+        self, call: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        """Make one Kubernetes API request, again when its connection fails.
+
+        The server may have carried out a request whose connection broke, so every call
+        made through here must accept the answer a repeat gets: 409 for a create or a
+        replace that landed, 404 for a delete that landed. Exec does not go through
+        here: its command may already have run.
+        """
+        delay = self.API_RETRY_BACKOFF_SEC
+        for attempt in range(1, self.API_REQUEST_ATTEMPTS):
+            try:
+                return await asyncio.to_thread(call, *args, **kwargs)
+            except HTTPError as error:
+                if not is_connection_failure(error):
+                    raise
+                self.logger.warning(
+                    "Kubernetes API connection failed on attempt %d of %d; "
+                    + "retrying in %.1fs: %r",
+                    attempt,
+                    self.API_REQUEST_ATTEMPTS,
+                    delay,
+                    error,
+                )
+            await asyncio.sleep(delay)
+            delay *= 2
+        return await asyncio.to_thread(call, *args, **kwargs)
+
     def resolve_image_mount_reference(self, reference: str) -> str:
         """Return an image-volume reference; subclasses may rewrite it for their registry."""
         return reference
@@ -798,9 +833,17 @@ class KubernetesEnvironment(BaseEnvironment):
             await self._delete_pod_then_policy()
 
     async def _delete_pod_then_policy(self) -> None:
+        await self._delete_pod()
+        await self._wait_for_pod_gone()
+        self._pod_started = False
+        self._pod_owner = None
+        if self.network_policy.network_mode != NetworkMode.PUBLIC:
+            await self._delete_policy_object()
+
+    async def _delete_pod(self) -> None:
         apis = await self._apis()
         try:
-            await asyncio.to_thread(
+            await self._request(
                 apis.pods.delete_namespaced_pod,
                 name=self.pod_name,
                 namespace=self.namespace,
@@ -811,11 +854,6 @@ class KubernetesEnvironment(BaseEnvironment):
         except k8s_client.ApiException as error:
             if error.status != 404:
                 raise
-        await self._wait_for_pod_gone()
-        self._pod_started = False
-        self._pod_owner = None
-        if self.network_policy.network_mode != NetworkMode.PUBLIC:
-            await self._delete_policy_object()
 
     @override
     async def _apply_network_policy(self, network_policy: NetworkPolicy) -> None:
@@ -833,7 +871,7 @@ class KubernetesEnvironment(BaseEnvironment):
             return
         apis = await self._apis()
         try:
-            await asyncio.to_thread(
+            await self._request(
                 apis.cilium_policies.create_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
                 version=CILIUM_POLICY_VERSION,
@@ -854,7 +892,7 @@ class KubernetesEnvironment(BaseEnvironment):
             # resourceVersion it holds, and a status update can change that version
             # between the read and replace.
             for attempt in range(1, self.POLICY_REPLACE_ATTEMPTS + 1):
-                live = await asyncio.to_thread(
+                live = await self._request(
                     apis.cilium_policies.get_namespaced_custom_object,
                     group=CILIUM_POLICY_GROUP,
                     version=CILIUM_POLICY_VERSION,
@@ -864,7 +902,7 @@ class KubernetesEnvironment(BaseEnvironment):
                 )
                 desired["metadata"]["resourceVersion"] = _resource_version(live)
                 try:
-                    await asyncio.to_thread(
+                    await self._request(
                         apis.cilium_policies.replace_namespaced_custom_object,
                         group=CILIUM_POLICY_GROUP,
                         version=CILIUM_POLICY_VERSION,
@@ -900,7 +938,7 @@ class KubernetesEnvironment(BaseEnvironment):
             "metadata": {"ownerReferences": [self._pod_owner]}
         }
         try:
-            await asyncio.to_thread(
+            await self._request(
                 apis.cilium_policies.patch_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
                 version=CILIUM_POLICY_VERSION,
@@ -917,7 +955,7 @@ class KubernetesEnvironment(BaseEnvironment):
     async def _delete_policy_object(self) -> None:
         apis = await self._apis()
         try:
-            await asyncio.to_thread(
+            await self._request(
                 apis.cilium_policies.delete_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
                 version=CILIUM_POLICY_VERSION,
@@ -933,41 +971,25 @@ class KubernetesEnvironment(BaseEnvironment):
         apis = await self._apis()
         pod = self.pod_manifest()
         try:
-            created = await asyncio.to_thread(
+            created = await self._request(
                 apis.pods.create_namespaced_pod, namespace=self.namespace, body=pod
             )
         except k8s_client.ApiException as error:
             if error.status != 409:
                 raise
-            existing = await asyncio.to_thread(
-                apis.pods.read_namespaced_pod,
-                name=self.pod_name,
-                namespace=self.namespace,
-            )
-            existing_metadata = existing.metadata
-            owner = (
-                None
-                if existing_metadata is None
-                else (existing_metadata.annotations or {}).get(SESSION_ID_ANNOTATION)
-            )
-            if owner != self.session_id:
-                raise RuntimeError(
-                    f"Pod {self.pod_name} already exists for Harbor session {owner!r}, "
-                    + f"not {self.session_id!r}: both fold to one pod name, so it is "
-                    + "not this trial's to replace."
-                ) from error
-            await asyncio.to_thread(
-                apis.pods.delete_namespaced_pod,
-                name=self.pod_name,
-                namespace=self.namespace,
-                body=k8s_client.V1DeleteOptions(
-                    grace_period_seconds=0, propagation_policy="Orphan"
-                ),
-            )
+            await self._read_own_pod(error)
+            await self._delete_pod()
             await self._wait_for_pod_gone()
-            created = await asyncio.to_thread(
-                apis.pods.create_namespaced_pod, namespace=self.namespace, body=pod
-            )
+            try:
+                created = await self._request(
+                    apis.pods.create_namespaced_pod, namespace=self.namespace, body=pod
+                )
+            except k8s_client.ApiException as repeated:
+                if repeated.status != 409:
+                    raise
+                # The name was free, so this pod is from the create whose connection
+                # failed after it landed.
+                created = await self._read_own_pod(repeated)
         created_metadata = created.metadata
         uid = None if created_metadata is None else created_metadata.uid
         if not uid:
@@ -982,10 +1004,32 @@ class KubernetesEnvironment(BaseEnvironment):
             "uid": uid,
         }
 
+    async def _read_own_pod(
+        self, conflict: k8s_client.ApiException
+    ) -> k8s_client.V1Pod:
+        """Return the pod that made a create answer 409, or refuse another session's."""
+        apis = await self._apis()
+        existing = await self._request(
+            apis.pods.read_namespaced_pod, name=self.pod_name, namespace=self.namespace
+        )
+        metadata = existing.metadata
+        owner = (
+            None
+            if metadata is None
+            else (metadata.annotations or {}).get(SESSION_ID_ANNOTATION)
+        )
+        if owner != self.session_id:
+            raise RuntimeError(
+                f"Pod {self.pod_name} already exists for Harbor session {owner!r}, "
+                + f"not {self.session_id!r}: both fold to one pod name, so it is "
+                + "not this trial's to replace."
+            ) from conflict
+        return existing
+
     async def _read_pod(self) -> k8s_client.V1Pod | None:
         apis = await self._apis()
         try:
-            return await asyncio.to_thread(
+            return await self._request(
                 apis.pods.read_namespaced_pod,
                 name=self.pod_name,
                 namespace=self.namespace,
@@ -1096,7 +1140,7 @@ class KubernetesEnvironment(BaseEnvironment):
             )
         apis = await self._apis()
         try:
-            service = await asyncio.to_thread(
+            service = await self._request(
                 apis.pods.read_namespaced_service,
                 name="kube-dns",
                 namespace="kube-system",

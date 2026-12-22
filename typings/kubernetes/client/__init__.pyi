@@ -2,6 +2,7 @@ from collections.abc import Mapping
 from datetime import datetime
 
 class Configuration:
+    host: str
     def __init__(self) -> None: ...
 
 class ApiClient:
