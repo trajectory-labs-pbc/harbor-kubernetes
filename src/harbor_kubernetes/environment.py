@@ -38,6 +38,7 @@ from kubernetes import config as k8s_config
 from kubernetes.config.incluster_config import SERVICE_TOKEN_FILENAME
 from kubernetes.config.kube_config import KUBE_CONFIG_DEFAULT_LOCATION, KubeConfigMerger
 from kubernetes.stream import stream
+from urllib3 import exceptions as http_errors
 
 from harbor_kubernetes.network_policy import (
     CILIUM_POLICY_GROUP,
@@ -218,23 +219,22 @@ class CiliumPolicyApi(Protocol):
     ) -> object: ...
 
 
-def _resource_version(live: object) -> str:
-    """Return a Cilium object's resource version or reject an invalid API response."""
-    if not _object_mapping(live):
-        raise RuntimeError(
-            f"live {CILIUM_POLICY_KIND} carries no metadata.resourceVersion"
-        )
-    metadata = live.get("metadata")
-    if not _object_mapping(metadata):
-        raise RuntimeError(
-            f"live {CILIUM_POLICY_KIND} carries no metadata.resourceVersion"
-        )
-    resource_version = metadata.get("resourceVersion")
-    if not isinstance(resource_version, str):
-        raise RuntimeError(
-            f"live {CILIUM_POLICY_KIND} carries no metadata.resourceVersion"
-        )
-    return resource_version
+def _policy_metadata(live: object, field: str) -> str:
+    """Return a string of a Cilium object's metadata or reject an invalid API response."""
+    metadata = live.get("metadata") if _object_mapping(live) else None
+    value = metadata.get(field) if _object_mapping(metadata) else None
+    if not isinstance(value, str):
+        raise RuntimeError(f"live {CILIUM_POLICY_KIND} carries no metadata.{field}")
+    return value
+
+
+def _is_connection_failure(error: http_errors.HTTPError) -> bool:
+    """Whether a connection broke or never opened; not a TLS or proxy error."""
+    # urllib3 wraps the last cause once its own immediate retries are spent.
+    cause = error.reason if isinstance(error, http_errors.MaxRetryError) else error
+    return isinstance(
+        cause, (http_errors.ProtocolError, http_errors.ConnectTimeoutError)
+    )
 
 
 type ExecOpener = Callable[[str, str, list[str], bool], ExecStream]
@@ -469,6 +469,10 @@ class KubernetesEnvironment(BaseEnvironment):
     # Whole-object policy replacements retry after a concurrent status update changes
     # the resource version between the read and replace.
     POLICY_REPLACE_ATTEMPTS: int = 5
+    # A policy request whose connection fails is repeated after 1 s, then after 2 s: an
+    # API server that is replaced breaks the connections it held.
+    POLICY_REQUEST_ATTEMPTS: int = 3
+    POLICY_RETRY_BACKOFF_SEC: float = 1.0
     EXEC_READY_ATTEMPTS: int = 60
 
     def __init__(
@@ -825,6 +829,26 @@ class KubernetesEnvironment(BaseEnvironment):
         if self._pod_started and network_policy.network_mode == NetworkMode.NO_NETWORK:
             await self._wait_for_egress_closed()
 
+    async def _policy_request[**P, T](
+        self, call: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        """Make a policy request, again when its connection fails.
+
+        The server may have carried out a request whose connection broke, so a repeated
+        create or replace can answer 409.
+        """
+        for attempt in range(1, self.POLICY_REQUEST_ATTEMPTS):
+            try:
+                return await asyncio.to_thread(call, *args, **kwargs)
+            except http_errors.HTTPError as error:
+                if not _is_connection_failure(error):
+                    raise
+                self.logger.warning(
+                    "Policy request attempt %d failed, retrying: %r", attempt, error
+                )
+            await asyncio.sleep(self.POLICY_RETRY_BACKOFF_SEC * 2 ** (attempt - 1))
+        return await asyncio.to_thread(call, *args, **kwargs)
+
     async def _apply_policy_object(self, network_policy: NetworkPolicy) -> None:
         desired = self.network_policy_manifest(network_policy)
         if desired is None:
@@ -833,7 +857,7 @@ class KubernetesEnvironment(BaseEnvironment):
             return
         apis = await self._apis()
         try:
-            await asyncio.to_thread(
+            await self._policy_request(
                 apis.cilium_policies.create_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
                 version=CILIUM_POLICY_VERSION,
@@ -854,7 +878,7 @@ class KubernetesEnvironment(BaseEnvironment):
             # resourceVersion it holds, and a status update can change that version
             # between the read and replace.
             for attempt in range(1, self.POLICY_REPLACE_ATTEMPTS + 1):
-                live = await asyncio.to_thread(
+                live = await self._policy_request(
                     apis.cilium_policies.get_namespaced_custom_object,
                     group=CILIUM_POLICY_GROUP,
                     version=CILIUM_POLICY_VERSION,
@@ -862,9 +886,11 @@ class KubernetesEnvironment(BaseEnvironment):
                     plural=CILIUM_POLICY_PLURAL,
                     name=self.network_policy_name,
                 )
-                desired["metadata"]["resourceVersion"] = _resource_version(live)
+                desired["metadata"]["resourceVersion"] = _policy_metadata(
+                    live, "resourceVersion"
+                )
                 try:
-                    await asyncio.to_thread(
+                    await self._policy_request(
                         apis.cilium_policies.replace_namespaced_custom_object,
                         group=CILIUM_POLICY_GROUP,
                         version=CILIUM_POLICY_VERSION,
@@ -887,8 +913,10 @@ class KubernetesEnvironment(BaseEnvironment):
 
         A JSON merge patch of ``metadata.ownerReferences`` carries no resource version,
         so a Cilium status update cannot turn the owner update into a stale-version
-        conflict. The policy spec and labels remain as the first apply wrote them. If
-        the policy is gone, write it again with the pod owner included.
+        conflict. It carries the policy's uid, which the API server never changes, so a
+        repeat is refused on another policy that took the name. The policy spec and
+        labels remain as the first apply wrote them. If the policy is gone, write it
+        again with the pod owner included.
         """
         if self._pod_owner is None:
             raise RuntimeError(
@@ -896,11 +924,22 @@ class KubernetesEnvironment(BaseEnvironment):
                 + f"{CILIUM_POLICY_KIND} cannot name it as owner."
             )
         apis = await self._apis()
-        patch: CiliumPolicyOwnerPatch = {
-            "metadata": {"ownerReferences": [self._pod_owner]}
-        }
         try:
-            await asyncio.to_thread(
+            live = await self._policy_request(
+                apis.cilium_policies.get_namespaced_custom_object,
+                group=CILIUM_POLICY_GROUP,
+                version=CILIUM_POLICY_VERSION,
+                namespace=self.namespace,
+                plural=CILIUM_POLICY_PLURAL,
+                name=self.network_policy_name,
+            )
+            patch: CiliumPolicyOwnerPatch = {
+                "metadata": {
+                    "uid": _policy_metadata(live, "uid"),
+                    "ownerReferences": [self._pod_owner],
+                }
+            }
+            await self._policy_request(
                 apis.cilium_policies.patch_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
                 version=CILIUM_POLICY_VERSION,

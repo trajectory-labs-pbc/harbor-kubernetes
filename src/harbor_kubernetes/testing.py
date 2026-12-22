@@ -134,6 +134,7 @@ class FakeCluster:
         self.pods: dict[str, k8s_client.V1Pod] = {}
         self.policies: dict[str, CiliumNetworkPolicyManifest] = {}
         self.resource_versions: dict[str, int] = {}
+        self.policy_uid: str = "3f0d2c1b-policy"
         self.status_writes_pending: dict[str, int] = {}
         self.status_writes: int = 0
         self._cilium_reports_status: bool = cilium_reports_status
@@ -267,6 +268,7 @@ class FakeCluster:
             **policy,
             "metadata": {
                 **policy["metadata"],
+                "uid": self.policy_uid,
                 "resourceVersion": str(self.resource_versions[name]),
             },
         }
@@ -289,6 +291,8 @@ class FakeCluster:
         assert all(isinstance(owner, dict) for owner in owner_references)
         if name not in self.policies:
             raise _not_found()
+        if body["metadata"]["uid"] != self.policy_uid:
+            raise k8s_client.ApiException(status=422, reason="Invalid")
         self._land_status_write(name)
         self.calls.append(("patch_policy", name))
         policy = self.policies[name]
@@ -407,4 +411,5 @@ def fake_environment(
     )
     environment.POLL_INTERVAL_SEC = 0.0
     environment.POLICY_PROBE_INTERVAL_SEC = 0.0
+    environment.POLICY_RETRY_BACKOFF_SEC = 0.0
     return environment
