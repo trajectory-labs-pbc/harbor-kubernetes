@@ -33,6 +33,7 @@ class V1ObjectMeta:
         labels: dict[str, str] | None = None,
         annotations: dict[str, str] | None = None,
         deletion_timestamp: datetime | None = None,
+        uid: str | None = None,
     ) -> None: ...
 
 class V1EnvVar:
@@ -186,14 +187,20 @@ class V1Pod:
         status: V1PodStatus | None = None,
     ) -> None: ...
 
+class V1Preconditions:
+    uid: str | None
+    def __init__(self, *, uid: str | None = None) -> None: ...
+
 class V1DeleteOptions:
     grace_period_seconds: int | None
     propagation_policy: str | None
+    preconditions: V1Preconditions | None
     def __init__(
         self,
         *,
         grace_period_seconds: int | None = None,
         propagation_policy: str | None = None,
+        preconditions: V1Preconditions | None = None,
     ) -> None: ...
 
 class V1ServiceSpec:
@@ -261,7 +268,14 @@ class CustomObjectsApi:
         body: object,
     ) -> object: ...
     def delete_namespaced_custom_object(
-        self, group: str, version: str, namespace: str, plural: str, name: str
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+        *,
+        body: V1DeleteOptions | None = None,
     ) -> object: ...
     def list_namespaced_custom_object(
         self, group: str, version: str, namespace: str, plural: str

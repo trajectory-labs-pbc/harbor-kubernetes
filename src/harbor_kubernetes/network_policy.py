@@ -123,11 +123,15 @@ class CiliumNetworkPolicyManifest(TypedDict):
 
 
 class _OwnerPatchMetadata(TypedDict):
+    uid: str
     ownerReferences: list[OwnerReference]
 
 
 class CiliumPolicyOwnerPatch(TypedDict):
-    """A JSON merge patch naming the policy's owner and changing nothing else."""
+    """A JSON merge patch naming the policy's owner and changing nothing else.
+
+    The uid is not a change: the API server refuses the patch for any other policy.
+    """
 
     metadata: _OwnerPatchMetadata
 

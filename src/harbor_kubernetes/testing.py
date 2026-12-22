@@ -120,6 +120,13 @@ def _not_found() -> k8s_client.ApiException:
     return k8s_client.ApiException(status=404, reason="NotFound")
 
 
+def _check_uid(body: k8s_client.V1DeleteOptions | None, uid: str | None) -> None:
+    """Refuse a delete whose uid precondition names another object."""
+    preconditions = None if body is None else body.preconditions
+    if preconditions is not None and preconditions.uid not in (None, uid):
+        raise k8s_client.ApiException(status=409, reason="Conflict")
+
+
 class FakeCluster:
     """The pod, Cilium custom-resource, service, and exec surfaces a trial uses."""
 
@@ -138,6 +145,9 @@ class FakeCluster:
         self.status_writes: int = 0
         self._cilium_reports_status: bool = cilium_reports_status
         self.calls: list[tuple[str, str]] = []
+        self.policy_uids: dict[str, str] = {}
+        self._pods_created: int = 0
+        self._policies_created: int = 0
         self.pod_deletions: list[k8s_client.V1DeleteOptions | None] = []
         self.egress_closes_after: int = egress_closes_after
         self.probes: int = 0
@@ -156,7 +166,10 @@ class FakeCluster:
         if metadata.name in self.pods:
             raise _conflict()
         self.calls.append(("create_pod", metadata.name))
-        metadata.uid = POD_UID
+        self._pods_created += 1
+        metadata.uid = (
+            POD_UID if self._pods_created == 1 else f"{POD_UID}-{self._pods_created}"
+        )
         self.pods[metadata.name] = body
         return body
 
@@ -195,11 +208,25 @@ class FakeCluster:
         body: k8s_client.V1DeleteOptions | None = None,
     ) -> object:
         del namespace
-        if self.pods.pop(name, None) is None:
+        pod = self.pods.get(name)
+        if pod is None:
             raise _not_found()
+        uid = None if pod.metadata is None else pod.metadata.uid
+        _check_uid(body, uid)
+        del self.pods[name]
         self.calls.append(("delete_pod", name))
         self.pod_deletions.append(body)
+        if body is None or body.propagation_policy != "Orphan":
+            self._collect_owned_by(uid)
         return None
+
+    def _collect_owned_by(self, uid: str | None) -> None:
+        """Garbage-collect each policy the deleted pod owned, as Kubernetes does."""
+        for name, policy in list(self.policies.items()):
+            owners = policy["metadata"].get("ownerReferences", [])
+            if any(owner["uid"] == uid for owner in owners):
+                del self.policies[name]
+                self.calls.append(("collect_policy", name))
 
     def read_namespaced_service(
         self, name: str, namespace: str
@@ -238,10 +265,23 @@ class FakeCluster:
             raise _conflict()
         self.calls.append(("create_policy", name))
         self.policies[name] = body
+        self._policies_created += 1
+        self.policy_uids[name] = f"policy-{self._policies_created}"
         self.resource_versions[name] = 1
         self._spec_written(name)
         self.probes = 0
-        return body
+        return self._live_policy(name)
+
+    def _live_policy(self, name: str) -> object:
+        policy = self.policies[name]
+        return {
+            **policy,
+            "metadata": {
+                **policy["metadata"],
+                "uid": self.policy_uids.setdefault(name, "policy-seeded"),
+                "resourceVersion": str(self.resource_versions[name]),
+            },
+        }
 
     def _spec_written(self, name: str) -> None:
         if self._cilium_reports_status:
@@ -262,14 +302,7 @@ class FakeCluster:
         del namespace
         if name not in self.policies:
             raise _not_found()
-        policy = self.policies[name]
-        live: object = {
-            **policy,
-            "metadata": {
-                **policy["metadata"],
-                "resourceVersion": str(self.resource_versions[name]),
-            },
-        }
+        live = self._live_policy(name)
         self._land_status_write(name)
         return live
 
@@ -289,6 +322,8 @@ class FakeCluster:
         assert all(isinstance(owner, dict) for owner in owner_references)
         if name not in self.policies:
             raise _not_found()
+        if body["metadata"]["uid"] != self.policy_uids.get(name):
+            raise k8s_client.ApiException(status=422, reason="Invalid")
         self._land_status_write(name)
         self.calls.append(("patch_policy", name))
         policy = self.policies[name]
@@ -324,12 +359,21 @@ class FakeCluster:
         return body
 
     def delete_namespaced_custom_object(
-        self, group: str, version: str, namespace: str, plural: str, name: str
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+        *,
+        body: k8s_client.V1DeleteOptions | None = None,
     ) -> object:
         self._require_cilium(group, version, plural)
         del namespace
-        if self.policies.pop(name, None) is None:
+        if name not in self.policies:
             raise _not_found()
+        _check_uid(body, self.policy_uids.get(name))
+        del self.policies[name]
         self.calls.append(("delete_policy", name))
         return None
 
