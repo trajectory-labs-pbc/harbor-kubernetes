@@ -41,6 +41,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="run opt-in E2E tests against the Kubernetes context named by --kube-context",
     )
     group.addoption(
+        "--e2e-in-cluster",
+        action="store_true",
+        default=False,
+        help="run opt-in E2E tests with the current pod's service account",
+    )
+    group.addoption(
         "--kube-context",
         default=None,
         metavar="CONTEXT",
@@ -53,6 +59,9 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers", "e2e: run a real plain-Harbor trial against a Kubernetes cluster"
     )
+    config.addinivalue_line(
+        "markers", "e2e_in_cluster: use the current pod's Kubernetes service account"
+    )
     if config.getoption("--e2e") and not config.getoption("--kube-context"):
         raise pytest.UsageError("--e2e requires --kube-context CONTEXT")
 
@@ -61,14 +70,19 @@ def pytest_collection_modifyitems(
     config: pytest.Config, items: list[pytest.Item]
 ) -> None:
     """Keep real-cluster tests out of normal local and CI unit runs."""
-    if config.getoption("--e2e"):
-        return
-    skip = pytest.mark.skip(
-        reason="pass --e2e --kube-context CONTEXT to run real-cluster E2E"
-    )
     for item in items:
-        if "e2e" in item.keywords:
-            item.add_marker(skip)
+        if item.get_closest_marker("e2e") is not None and not config.getoption("--e2e"):
+            item.add_marker(
+                pytest.mark.skip(
+                    reason="pass --e2e --kube-context CONTEXT to run real-cluster E2E"
+                )
+            )
+        if item.get_closest_marker(
+            "e2e_in_cluster"
+        ) is not None and not config.getoption("--e2e-in-cluster"):
+            item.add_marker(
+                pytest.mark.skip(reason="pass --e2e-in-cluster from a Kubernetes pod")
+            )
 
 
 @pytest.fixture(scope="session")
