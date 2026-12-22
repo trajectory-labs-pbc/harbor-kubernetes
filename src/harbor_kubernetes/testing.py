@@ -276,7 +276,7 @@ class FakeCluster:
         self.resource_versions[name] = 1
         self._spec_written(name)
         self.probes = 0
-        return body
+        return {**body, "metadata": {**metadata, "uid": self.policy_uid}}
 
     def _spec_written(self, name: str) -> None:
         if self._cilium_reports_status:
@@ -371,16 +371,23 @@ class FakeCluster:
         self.calls.append(("delete_policy", name))
         return None
 
-    def _denies_egress(self) -> bool:
+    def _denies_egress(self, pod: str) -> bool:
+        metadata = self.pods[pod].metadata
+        assert metadata is not None
+        labels = {
+            **(metadata.labels or {}),
+            "io.kubernetes.pod.namespace": metadata.namespace,
+        }
         return any(
             policy["spec"].get("egressDeny") == [{"toEntities": ["all"]}]
+            and policy["spec"]["endpointSelector"]["matchLabels"].items()
+            <= labels.items()
             for policy in self.policies.values()
         )
 
-    def _answer_probe(self, argv: list[str]) -> tuple[int, bytes, bytes]:
-        del argv
+    def _answer_probe(self, pod: str) -> tuple[int, bytes, bytes]:
         self.probes += 1
-        closed = self._denies_egress() and self.probes > self.egress_closes_after
+        closed = self._denies_egress(pod) and self.probes > self.egress_closes_after
         return 0, (b"CLOSED\n" if closed else b"OPEN\n"), b""
 
     def _local_exec_command(
@@ -423,7 +430,7 @@ class FakeCluster:
         probe = len(command) == 3 and "/dev/tcp/" in command[-1]
         return FakeExecStream(
             self._local_exec_command(command),
-            self._answer_probe if probe else None,
+            (lambda _: self._answer_probe(pod)) if probe else None,
             attempt_timeout_sec=attempt_timeout_sec,
         )
 

@@ -20,6 +20,7 @@ from urllib3.connectionpool import HTTPSConnectionPool
 from urllib3.exceptions import MaxRetryError, ProtocolError, SSLError
 
 from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
+from harbor_kubernetes.network_policy import CiliumPolicySpec
 from harbor_kubernetes.testing import (
     NAMESPACE,
     POD,
@@ -73,29 +74,85 @@ def _environment(tmp_path: Path, cluster: FakeCluster) -> KubernetesEnvironment:
     return fake_environment(KubernetesEnvironment, tmp_path, cluster)
 
 
+def _requested_spec(
+    environment: KubernetesEnvironment, mode: NetworkMode
+) -> CiliumPolicySpec:
+    manifest = environment.network_policy_manifest(network_policy(mode))
+    assert manifest is not None
+    return manifest["spec"]
+
+
+async def test_a_start_makes_no_policy_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A role that may not read policies can start a trial."""
+    cluster = FakeCluster()
+    reads = _failing(
+        monkeypatch,
+        cluster,
+        "get_namespaced_custom_object",
+        landed=False,
+        error=lambda: k8s_client.ApiException(status=403, reason="Forbidden"),
+    )
+
+    await _environment(tmp_path, cluster).start(False)
+
+    assert reads == []
+
+
+async def test_a_policy_gone_before_a_repeated_owner_patch_is_written_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cluster = FakeCluster()
+    environment = _environment(tmp_path, cluster)
+
+    def gone() -> Exception:
+        del cluster.policies[POLICY]
+        return _reset()
+
+    _failing(
+        monkeypatch,
+        cluster,
+        "patch_namespaced_custom_object",
+        landed=False,
+        error=gone,
+    )
+
+    await environment.start(False)
+
+    policy = cluster.policies[POLICY]
+    owners = policy["metadata"].get("ownerReferences")
+    assert owners is not None
+    assert [owner["uid"] for owner in owners] == [POD_UID]
+    assert policy["spec"] == _requested_spec(environment, NetworkMode.ALLOWLIST)
+
+
 @pytest.mark.parametrize("landed", [False, True], ids=["lost", "landed"])
 @pytest.mark.parametrize(
     "method",
     [
         "create_namespaced_custom_object",
         "patch_namespaced_custom_object",
-        "get_namespaced_custom_object",
     ],
 )
 async def test_a_trial_starts_through_one_failed_connection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, landed: bool
 ) -> None:
-    """The started trial has one pod, and its policy names that pod as owner."""
+    """The started trial has one pod, under the whole policy it asked for."""
     cluster = FakeCluster()
+    environment = _environment(tmp_path, cluster)
     calls = _failing(monkeypatch, cluster, method, landed=landed)
 
-    await _environment(tmp_path, cluster).start(False)
+    await environment.start(False)
 
     assert len(calls) >= 2
     assert list(cluster.pods) == [POD]
     owners = cluster.policies[POLICY]["metadata"].get("ownerReferences")
     assert owners is not None
     assert [owner["uid"] for owner in owners] == [POD_UID]
+    assert cluster.policies[POLICY]["spec"] == _requested_spec(
+        environment, NetworkMode.ALLOWLIST
+    )
 
 
 @pytest.mark.parametrize("landed", [False, True], ids=["lost", "landed"])
@@ -110,8 +167,8 @@ async def test_a_trial_starts_through_one_failed_connection(
 async def test_a_phase_switch_survives_one_failed_connection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str, landed: bool
 ) -> None:
-    """A policy change between phases is repeated, whether or not it landed."""
-    cluster = FakeCluster()
+    """The whole policy is in force, and its egress seen closed, before the phase."""
+    cluster = FakeCluster(egress_closes_after=2)
     environment = _environment(tmp_path, cluster)
     await environment.start(False)
     calls = _failing(monkeypatch, cluster, method, landed=landed)
@@ -119,9 +176,11 @@ async def test_a_phase_switch_survives_one_failed_connection(
     await environment.set_network_policy(network_policy(NetworkMode.NO_NETWORK))
 
     assert len(calls) >= 2
-    assert cluster.policies[POLICY]["spec"].get("egressDeny") == [
-        {"toEntities": ["all"]}
-    ]
+    assert cluster.policies[POLICY]["spec"] == _requested_spec(
+        environment, NetworkMode.NO_NETWORK
+    )
+    # Two probes find egress open, then two agree that it is closed.
+    assert cluster.probes == 4
 
 
 @pytest.mark.parametrize(

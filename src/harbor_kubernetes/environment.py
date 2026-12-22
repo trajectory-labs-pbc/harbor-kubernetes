@@ -898,11 +898,11 @@ class KubernetesEnvironment(BaseEnvironment):
             )
         if self._requires_dns_probe():
             await self._dns_probe_target()
-        await self._apply_policy_object(self.network_policy)
+        policy_uid = await self._apply_policy_object(self.network_policy)
         await self._create_pod()
         self._pod_started = True
-        if self.network_policy.network_mode != NetworkMode.PUBLIC:
-            await self._own_policy_object()
+        if policy_uid is not None:
+            await self._own_policy_object(policy_uid)
         await self._wait_for_pod_ready()
         await self._wait_for_exec_ready()
         if self.network_policy.network_mode == NetworkMode.NO_NETWORK:
@@ -973,15 +973,16 @@ class KubernetesEnvironment(BaseEnvironment):
             await asyncio.sleep(self.POLICY_RETRY_BACKOFF_SEC * 2 ** (attempt - 1))
         return await asyncio.to_thread(call, *args, **kwargs)
 
-    async def _apply_policy_object(self, network_policy: NetworkPolicy) -> None:
+    async def _apply_policy_object(self, network_policy: NetworkPolicy) -> str | None:
+        """Put the policy in force and return its uid; None for public, which has none."""
         desired = self.network_policy_manifest(network_policy)
         if desired is None:
             if self._pod_started:
                 await self._delete_policy_object()
-            return
+            return None
         apis = await self._apis()
         try:
-            await self._policy_request(
+            created = await self._policy_request(
                 apis.cilium_policies.create_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
                 version=CILIUM_POLICY_VERSION,
@@ -1030,9 +1031,11 @@ class KubernetesEnvironment(BaseEnvironment):
                     ):
                         raise
                 else:
-                    return
+                    return _policy_metadata(live, "uid")
+        else:
+            return _policy_metadata(created, "uid")
 
-    async def _own_policy_object(self) -> None:
+    async def _own_policy_object(self, policy_uid: str) -> None:
         """Name the trial pod as its policy owner without changing the policy.
 
         A JSON merge patch of ``metadata.ownerReferences`` carries no resource version,
@@ -1048,21 +1051,10 @@ class KubernetesEnvironment(BaseEnvironment):
                 + f"{CILIUM_POLICY_KIND} cannot name it as owner."
             )
         apis = await self._apis()
+        patch: CiliumPolicyOwnerPatch = {
+            "metadata": {"uid": policy_uid, "ownerReferences": [self._pod_owner]}
+        }
         try:
-            live = await self._policy_request(
-                apis.cilium_policies.get_namespaced_custom_object,
-                group=CILIUM_POLICY_GROUP,
-                version=CILIUM_POLICY_VERSION,
-                namespace=self.namespace,
-                plural=CILIUM_POLICY_PLURAL,
-                name=self.network_policy_name,
-            )
-            patch: CiliumPolicyOwnerPatch = {
-                "metadata": {
-                    "uid": _policy_metadata(live, "uid"),
-                    "ownerReferences": [self._pod_owner],
-                }
-            }
             await self._policy_request(
                 apis.cilium_policies.patch_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
