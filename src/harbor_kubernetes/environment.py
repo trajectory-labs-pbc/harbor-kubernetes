@@ -243,27 +243,29 @@ class CiliumPolicyApi(Protocol):
     ) -> object: ...
 
     def delete_namespaced_custom_object(
-        self, group: str, version: str, namespace: str, plural: str, name: str
+        self,
+        group: str,
+        version: str,
+        namespace: str,
+        plural: str,
+        name: str,
+        *,
+        body: k8s_client.V1DeleteOptions | None = None,
     ) -> object: ...
 
 
-def _resource_version(live: object) -> str:
-    """Return a Cilium object's resource version or reject an invalid API response."""
-    if not _object_mapping(live):
-        raise RuntimeError(
-            f"live {CILIUM_POLICY_KIND} carries no metadata.resourceVersion"
-        )
-    metadata = live.get("metadata")
-    if not _object_mapping(metadata):
-        raise RuntimeError(
-            f"live {CILIUM_POLICY_KIND} carries no metadata.resourceVersion"
-        )
-    resource_version = metadata.get("resourceVersion")
-    if not isinstance(resource_version, str):
-        raise RuntimeError(
-            f"live {CILIUM_POLICY_KIND} carries no metadata.resourceVersion"
-        )
-    return resource_version
+def _policy_metadata(live: object, field: str) -> str:
+    """Return a string of a Cilium object's metadata or reject an invalid API response."""
+    metadata = live.get("metadata") if _object_mapping(live) else None
+    value = metadata.get(field) if _object_mapping(metadata) else None
+    if not isinstance(value, str):
+        raise RuntimeError(f"live {CILIUM_POLICY_KIND} carries no metadata.{field}")
+    return value
+
+
+def _pod_uid(pod: k8s_client.V1Pod | None) -> str | None:
+    metadata = None if pod is None else pod.metadata
+    return None if metadata is None else metadata.uid or None
 
 
 type ExecOpener = Callable[[str, str, list[str], bool], ExecStream]
@@ -620,6 +622,8 @@ class KubernetesEnvironment(BaseEnvironment):
         self._connected_apis: KubernetesApis | None = apis
         self._pod_started: bool = False
         self._pod_owner: OwnerReference | None = None
+        self._pod_create: asyncio.Future[k8s_client.V1Pod] | None = None
+        self._policy_uid: str | None = None
         self._cluster_dns_target: str | None = None
         super().__init__(
             environment_dir=environment_dir,
@@ -780,13 +784,34 @@ class KubernetesEnvironment(BaseEnvironment):
 
         The server may have carried out a request whose connection broke, so every call
         made through here must accept the answer a repeat gets: 409 for a create or a
-        replace that landed, 404 for a delete that landed. Exec does not go through
-        here: its command may already have run.
+        replace that landed, 404 for a delete that landed. By the time of a repeat another
+        object can stand under the same name, so a delete or a patch names the uid it is
+        for. Exec does not go through here: its command may already have run.
         """
+        return await self._retry(lambda: asyncio.to_thread(call, *args, **kwargs))
+
+    async def _post_pod(self, pod: k8s_client.V1Pod) -> k8s_client.V1Pod:
+        """Create the pod, and keep the request in ``_pod_create`` for ``stop``.
+
+        A cancellation does not stop a request that is on its worker thread.
+        """
+        apis = await self._apis()
+
+        def attempt() -> Awaitable[k8s_client.V1Pod]:
+            self._pod_create = asyncio.ensure_future(
+                asyncio.to_thread(
+                    apis.pods.create_namespaced_pod, namespace=self.namespace, body=pod
+                )
+            )
+            return asyncio.shield(self._pod_create)
+
+        return await self._retry(attempt)
+
+    async def _retry[T](self, request: Callable[[], Awaitable[T]]) -> T:
         delay = self.API_RETRY_BACKOFF_SEC
         for attempt in range(1, self.API_REQUEST_ATTEMPTS):
             try:
-                return await asyncio.to_thread(call, *args, **kwargs)
+                return await request()
             except HTTPError as error:
                 if not is_connection_failure(error):
                     raise
@@ -800,7 +825,7 @@ class KubernetesEnvironment(BaseEnvironment):
                 )
             await asyncio.sleep(delay)
             delay *= 2
-        return await asyncio.to_thread(call, *args, **kwargs)
+        return await request()
 
     def resolve_image_mount_reference(self, reference: str) -> str:
         """Return an image-volume reference; subclasses may rewrite it for their registry."""
@@ -957,14 +982,46 @@ class KubernetesEnvironment(BaseEnvironment):
             await self._delete_pod_then_policy()
 
     async def _delete_pod_then_policy(self) -> None:
-        await self._delete_pod()
-        await self._wait_for_pod_gone()
+        settled = await self._settle_pod_create()
+        pod = await self._read_pod() if self._pod_owner is None else None
+        uid = _pod_uid(pod) if self._pod_owner is None else self._pod_owner["uid"]
+        gone = await self._delete_pod(uid)
         self._pod_started = False
         self._pod_owner = None
-        if self.network_policy.network_mode != NetworkMode.PUBLIC:
-            await self._delete_policy_object()
+        if self.network_policy.network_mode == NetworkMode.PUBLIC:
+            return
+        if not settled:
+            raise RuntimeError(
+                f"The create of pod {self.pod_name} in {self.namespace} did not end "
+                + f"within {self.POD_DELETE_TIMEOUT_SEC:.0f}s, so the pod may still "
+                + f"appear; its {CILIUM_POLICY_KIND} {self.network_policy_name} is left "
+                + "in place."
+            )
+        if not gone:
+            self.logger.warning(
+                "Pod %s in %s was replaced by another; %s %s is left in place for it",
+                self.pod_name,
+                self.namespace,
+                CILIUM_POLICY_KIND,
+                self.network_policy_name,
+            )
+            return
+        await self._delete_policy_object()
 
-    async def _delete_pod(self) -> None:
+    async def _settle_pod_create(self) -> bool:
+        """Wait for a pod create that a cancellation left running; False if it goes on."""
+        if self._pod_create is None:
+            return True
+        done, _ = await asyncio.wait(
+            {self._pod_create}, timeout=self.POD_DELETE_TIMEOUT_SEC
+        )
+        return bool(done)
+
+    async def _delete_pod(self, uid: str | None) -> bool:
+        """Delete the pod *uid*, or any when it is None, and wait until it is gone.
+
+        Returns False when another pod stands under its name, which is left alone.
+        """
         apis = await self._apis()
         try:
             await self._request(
@@ -972,12 +1029,16 @@ class KubernetesEnvironment(BaseEnvironment):
                 name=self.pod_name,
                 namespace=self.namespace,
                 body=k8s_client.V1DeleteOptions(
-                    grace_period_seconds=0, propagation_policy="Orphan"
+                    grace_period_seconds=0,
+                    propagation_policy="Orphan",
+                    preconditions=k8s_client.V1Preconditions(uid=uid),
                 ),
             )
         except k8s_client.ApiException as error:
-            if error.status != 404:
+            # 404: it is gone. 409: the name is another pod's.
+            if error.status not in (404, 409):
                 raise
+        return await self._wait_for_pod_gone(uid)
 
     @override
     async def _apply_network_policy(self, network_policy: NetworkPolicy) -> None:
@@ -995,7 +1056,7 @@ class KubernetesEnvironment(BaseEnvironment):
             return
         apis = await self._apis()
         try:
-            await self._request(
+            created = await self._request(
                 apis.cilium_policies.create_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
                 version=CILIUM_POLICY_VERSION,
@@ -1024,7 +1085,9 @@ class KubernetesEnvironment(BaseEnvironment):
                     plural=CILIUM_POLICY_PLURAL,
                     name=self.network_policy_name,
                 )
-                desired["metadata"]["resourceVersion"] = _resource_version(live)
+                desired["metadata"]["resourceVersion"] = _policy_metadata(
+                    live, "resourceVersion"
+                )
                 try:
                     await self._request(
                         apis.cilium_policies.replace_namespaced_custom_object,
@@ -1042,24 +1105,31 @@ class KubernetesEnvironment(BaseEnvironment):
                     ):
                         raise
                 else:
+                    self._policy_uid = _policy_metadata(live, "uid")
                     return
+        else:
+            self._policy_uid = _policy_metadata(created, "uid")
 
     async def _own_policy_object(self) -> None:
         """Name the trial pod as its policy owner without changing the policy.
 
         A JSON merge patch of ``metadata.ownerReferences`` carries no resource version,
         so a Cilium status update cannot turn the owner update into a stale-version
-        conflict. The policy spec and labels remain as the first apply wrote them. If
+        conflict. It carries the policy's uid, which the API server refuses to change, so
+        the patch fails on another policy under the same name. The policy spec and labels remain as the first apply wrote them. If
         the policy is gone, write it again with the pod owner included.
         """
-        if self._pod_owner is None:
+        if self._pod_owner is None or self._policy_uid is None:
             raise RuntimeError(
-                f"Pod {self.pod_name} has no uid recorded, so its "
-                + f"{CILIUM_POLICY_KIND} cannot name it as owner."
+                f"Pod {self.pod_name} or its {CILIUM_POLICY_KIND} has no uid recorded, "
+                + "so the policy cannot name the pod as owner."
             )
         apis = await self._apis()
         patch: CiliumPolicyOwnerPatch = {
-            "metadata": {"ownerReferences": [self._pod_owner]}
+            "metadata": {
+                "uid": self._policy_uid,
+                "ownerReferences": [self._pod_owner],
+            }
         }
         try:
             await self._request(
@@ -1079,6 +1149,16 @@ class KubernetesEnvironment(BaseEnvironment):
     async def _delete_policy_object(self) -> None:
         apis = await self._apis()
         try:
+            if self._policy_uid is None:
+                live = await self._request(
+                    apis.cilium_policies.get_namespaced_custom_object,
+                    group=CILIUM_POLICY_GROUP,
+                    version=CILIUM_POLICY_VERSION,
+                    namespace=self.namespace,
+                    plural=CILIUM_POLICY_PLURAL,
+                    name=self.network_policy_name,
+                )
+                self._policy_uid = _policy_metadata(live, "uid")
             await self._request(
                 apis.cilium_policies.delete_namespaced_custom_object,
                 group=CILIUM_POLICY_GROUP,
@@ -1086,37 +1166,34 @@ class KubernetesEnvironment(BaseEnvironment):
                 namespace=self.namespace,
                 plural=CILIUM_POLICY_PLURAL,
                 name=self.network_policy_name,
+                body=k8s_client.V1DeleteOptions(
+                    preconditions=k8s_client.V1Preconditions(uid=self._policy_uid)
+                ),
             )
         except k8s_client.ApiException as error:
-            if error.status != 404:
+            # 404: it is gone. 409: the name is another policy's.
+            if error.status not in (404, 409):
                 raise
+        self._policy_uid = None
 
     async def _create_pod(self) -> None:
-        apis = await self._apis()
         pod = self.pod_manifest()
         try:
-            created = await self._request(
-                apis.pods.create_namespaced_pod, namespace=self.namespace, body=pod
-            )
+            created = await self._post_pod(pod)
         except k8s_client.ApiException as error:
             if error.status != 409:
                 raise
-            await self._read_own_pod(error)
-            await self._delete_pod()
-            await self._wait_for_pod_gone()
+            await self._delete_pod(_pod_uid(await self._read_own_pod(error)))
             try:
-                created = await self._request(
-                    apis.pods.create_namespaced_pod, namespace=self.namespace, body=pod
-                )
+                created = await self._post_pod(pod)
             except k8s_client.ApiException as repeated:
                 if repeated.status != 409:
                     raise
-                # The name was free, so this pod is from the create whose connection
-                # failed after it landed.
+                # The leftover is gone, so this session's pod is from the create whose
+                # connection failed after it landed.
                 created = await self._read_own_pod(repeated)
-        created_metadata = created.metadata
-        uid = None if created_metadata is None else created_metadata.uid
-        if not uid:
+        uid = _pod_uid(created)
+        if uid is None:
             raise RuntimeError(
                 f"The API server created pod {self.pod_name} but returned no uid for it, "
                 + f"so its {CILIUM_POLICY_KIND} cannot name it as owner."
@@ -1173,9 +1250,12 @@ class KubernetesEnvironment(BaseEnvironment):
                 return None
             raise
 
-    async def _wait_for_pod_gone(self) -> None:
+    async def _wait_for_pod_gone(self, uid: str | None) -> bool:
+        """Wait until the pod *uid* is gone; False when another has taken its name."""
         deadline = time.monotonic() + self.POD_DELETE_TIMEOUT_SEC
-        while await self._read_pod() is not None:
+        while (pod := await self._read_pod()) is not None:
+            if uid is not None and _pod_uid(pod) != uid:
+                return False
             if time.monotonic() >= deadline:
                 raise RuntimeError(
                     f"Pod {self.pod_name} in {self.namespace} was not deleted within "
@@ -1183,6 +1263,7 @@ class KubernetesEnvironment(BaseEnvironment):
                     + f"{self.network_policy_name} is left in place."
                 )
             await asyncio.sleep(self.POLL_INTERVAL_SEC)
+        return True
 
     async def _wait_for_pod_ready(self) -> None:
         deadline = time.monotonic() + self.pod_ready_timeout_sec
