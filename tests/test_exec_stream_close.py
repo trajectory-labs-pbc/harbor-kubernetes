@@ -20,6 +20,7 @@ import pytest
 
 from harbor_kubernetes.environment import KubernetesEnvironment
 from harbor_kubernetes.testing import FakeCluster, FakeExecStream, fake_environment
+from harbor_kubernetes.transport import TIMEOUT_EXIT_CODE, TIMEOUT_KILL_AFTER_SEC
 
 # How long the stand-in close blocks after it marks the stream closed.
 _CLOSE_SEC = 1.0
@@ -27,6 +28,7 @@ _CLOSE_SEC = 1.0
 _TICK_SEC = 0.05
 # Far shorter than the command, which runs until its stream closes.
 _CLIENT_TIMEOUT_SEC = 0.2
+_COMMAND_TIMEOUT_SEC = 1
 # About 20 wakes fit in the close. A close on the loop's thread lets none happen.
 _MIN_WAKES_DURING_CLOSE = 5
 # What a close on a thread of its own leaves for the rest of _run.
@@ -168,12 +170,8 @@ class _FailingCloseStream(_SlowCloseStream):
 
 
 class _Environment(KubernetesEnvironment):
-    async def run_command(
-        self, *, client_timeout_sec: float | None = None
-    ) -> tuple[int, bytes, bytes]:
-        return await self._run(
-            ["sh", "-c", "sleep 30"], client_timeout_sec=client_timeout_sec
-        )
+    async def run_command(self) -> tuple[int, bytes, bytes]:
+        return await self._run(["sh", "-c", "sleep 30"])
 
 
 def _environment(tmp_path: Path, stream: _SlowCloseStream) -> _Environment:
@@ -274,44 +272,62 @@ async def _until_thread_exits(thread: threading.Thread, *, within_sec: float) ->
         await asyncio.sleep(0.01)
 
 
+def _shorten_client_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        _Environment,
+        "EXEC_CLIENT_SLACK_SEC",
+        _CLIENT_TIMEOUT_SEC - _COMMAND_TIMEOUT_SEC - TIMEOUT_KILL_AFTER_SEC,
+    )
+
+
 async def test_a_timed_out_command_closes_its_stream_while_the_loop_runs(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stream = _SlowCloseStream()
     environment = _environment(tmp_path, stream)
+    _shorten_client_deadline(monkeypatch)
 
     async with _ticking() as wakes:
-        with pytest.raises(TimeoutError):
-            await environment.run_command(client_timeout_sec=_CLIENT_TIMEOUT_SEC)
+        result = await environment.exec("sleep 30", timeout_sec=_COMMAND_TIMEOUT_SEC)
 
+    assert (result.stdout, result.stderr, result.return_code) == (
+        None,
+        f"Command timed out after {_COMMAND_TIMEOUT_SEC} seconds",
+        TIMEOUT_EXIT_CODE,
+    )
+    assert stream.running.is_set()
     assert _wakes_during_close(stream, wakes) >= _MIN_WAKES_DURING_CLOSE
     assert stream.closes == 1
 
 
 async def test_a_timed_out_command_closes_its_stream_while_the_default_executor_is_full(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _use_one_default_worker()
     stream = _SlowCloseStream()
     environment = _environment(tmp_path, stream)
+    _shorten_client_deadline(monkeypatch)
 
     try:
         async with _ticking() as wakes:
             run = asyncio.create_task(
-                environment.run_command(client_timeout_sec=_CLIENT_TIMEOUT_SEC)
+                environment.exec("sleep 30", timeout_sec=_COMMAND_TIMEOUT_SEC)
             )
             # The close's time plus 2 s after the timeout expires.
             done, _ = await asyncio.wait(
                 {run}, timeout=_CLIENT_TIMEOUT_SEC + _CLOSE_SEC + _SLACK_SEC
             )
-            assert done, (
-                "_run did not raise its timeout within the close's time plus 2 s"
-            )
-            with pytest.raises(TimeoutError):
-                run.result()
+            assert done, "exec did not return within the close's time plus 2 s"
+            result = run.result()
     finally:
         stream.end_command()
 
+    assert (result.stdout, result.stderr, result.return_code) == (
+        None,
+        f"Command timed out after {_COMMAND_TIMEOUT_SEC} seconds",
+        TIMEOUT_EXIT_CODE,
+    )
+    assert stream.running.is_set()
     assert _wakes_during_close(stream, wakes) >= _MIN_WAKES_DURING_CLOSE
     assert stream.closes == 1
 

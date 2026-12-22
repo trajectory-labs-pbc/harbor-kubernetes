@@ -21,7 +21,7 @@ classifiers = [
 # openai<3, which a hard dependency would force on every environment that installs this
 # package. Install it beside Harbor, or take the `harbor` extra.
 dependencies = [
-    "kubernetes>=29.0.0,<36",
+    "kubernetes>=30.1.0,<36",
 ]
 
 [project.optional-dependencies]

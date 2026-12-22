@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import shlex
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
@@ -11,7 +13,9 @@ from harbor.models.task.config import EnvironmentConfig, NetworkMode, NetworkPol
 from harbor.models.trial.config import ServiceVolumeConfig
 from harbor.models.trial.paths import TrialPaths
 from kubernetes import client as k8s_client
+from websocket import WebSocketTimeoutException
 
+from harbor_kubernetes._detached_exec import PATH_ASSIGNMENTS, STATE_ROOT
 from harbor_kubernetes.environment import KubernetesApis, KubernetesEnvironment
 from harbor_kubernetes.network_policy import (
     CiliumNetworkPolicyManifest,
@@ -41,12 +45,29 @@ POD_UID: Final = "0f6c2a8e-5d1b-4f7a-9c3e-2b8d4a6f1e90"
 type Answer = Callable[[list[str]], tuple[int, bytes, bytes]]
 
 
+def _remap_detached_path_assignments(script: str, runtime_dir: Path) -> str:
+    assert PATH_ASSIGNMENTS in script, "Detached script has no paths"
+    assignments = (
+        f"system_root={shlex.quote(str(runtime_dir.parent))}\n"
+        f"runtime_root={shlex.quote(str(runtime_dir))}\n"
+        f"trusted_uid={os.geteuid()}\n"
+    )
+    return script.replace(PATH_ASSIGNMENTS, assignments, 1)
+
+
 class FakeExecStream:
     """A Kubernetes exec websocket that runs the provider's shell protocol locally."""
 
-    def __init__(self, argv: list[str], answer: Answer | None) -> None:
+    def __init__(
+        self,
+        argv: list[str],
+        answer: Answer | None,
+        *,
+        attempt_timeout_sec: float | None = None,
+    ) -> None:
         self.argv: list[str] = argv
         self.answer: Answer | None = answer
+        self.attempt_timeout_sec: float | None = attempt_timeout_sec
         self.stdin: bytearray = bytearray()
         self.open: bool = True
         self.channels: dict[int, bytes] = {}
@@ -71,13 +92,18 @@ class FakeExecStream:
         if not self.open:
             return
         if self.answer is None:
-            complete = subprocess.run(
-                self.argv,
-                input=bytes(self.stdin),
-                capture_output=True,
-                check=False,
-                timeout=120,
-            )
+            try:
+                complete = subprocess.run(
+                    self.argv,
+                    input=bytes(self.stdin),
+                    capture_output=True,
+                    check=False,
+                    timeout=self.attempt_timeout_sec or 120,
+                )
+            except subprocess.TimeoutExpired as error:
+                if self.attempt_timeout_sec is None:
+                    raise
+                raise WebSocketTimeoutException("Fake exec read timed out") from error
             self.status, stdout, stderr = (
                 complete.returncode,
                 complete.stdout,
@@ -145,6 +171,7 @@ class FakeCluster:
         self.cilium_enabled: bool = True
         self.cilium_create_error: k8s_client.ApiException | None = cilium_create_error
         self.service_dns_ip: str | None = "10.96.0.10"
+        self.detached_runtime_dir: Path | None = None
 
     def create_namespaced_pod(
         self, namespace: str, body: k8s_client.V1Pod
@@ -160,8 +187,14 @@ class FakeCluster:
         self.pods[metadata.name] = body
         return body
 
-    def read_namespaced_pod(self, name: str, namespace: str) -> k8s_client.V1Pod:
-        del namespace
+    def read_namespaced_pod(
+        self,
+        name: str,
+        namespace: str,
+        *,
+        _request_timeout: int | tuple[float, float] | None = None,
+    ) -> k8s_client.V1Pod:
+        del namespace, _request_timeout
         pod = self.pods.get(name)
         if pod is None:
             raise _not_found()
@@ -182,6 +215,7 @@ class FakeCluster:
                     ready=waiting is None,
                     restart_count=0,
                     state=k8s_client.V1ContainerState(waiting=waiting),
+                    container_id="containerd://fake-main" if not waiting else None,
                 )
             ],
         )
@@ -345,14 +379,49 @@ class FakeCluster:
         closed = self._denies_egress() and self.probes > self.egress_closes_after
         return 0, (b"CLOSED\n" if closed else b"OPEN\n"), b""
 
+    def _local_exec_command(
+        self, command: list[str], *, runtime_dir: Path | None = None
+    ) -> list[str]:
+        if len(command) < 4 or not command[3].startswith("harbor-detach-"):
+            return command
+        if command[3] == "harbor-detach-signal":
+            assert PATH_ASSIGNMENTS not in command[2], "Signal script must be pathless"
+            return command
+        runtime_dir = runtime_dir or self.detached_runtime_dir
+        if runtime_dir is None:
+            raise RuntimeError(
+                "Local detached exec requires a fake pod runtime directory"
+            )
+        remote = Path(command[4])
+        assert remote.parent == Path(STATE_ROOT)
+        script = _remap_detached_path_assignments(command[2], runtime_dir)
+        local = runtime_dir / remote.parent.name / remote.name
+        return [*command[:2], script, command[3], str(local), *command[5:]]
+
     def open_exec(
         self, pod: str, namespace: str, command: list[str], stdin: bool
     ) -> FakeExecStream:
+        return self.open_exec_bounded(pod, namespace, command, stdin)
+
+    def open_exec_bounded(
+        self,
+        pod: str,
+        namespace: str,
+        command: list[str],
+        stdin: bool,
+        *,
+        attempt_timeout_sec: float | None = None,
+    ) -> FakeExecStream:
+        """Open a local shell stream with the detached operation's read bound."""
         del namespace, stdin
         if pod not in self.pods:
             raise _not_found()
-        probe = "/dev/tcp/" in command[-1]
-        return FakeExecStream(command, self._answer_probe if probe else None)
+        probe = len(command) == 3 and "/dev/tcp/" in command[-1]
+        return FakeExecStream(
+            self._local_exec_command(command),
+            self._answer_probe if probe else None,
+            attempt_timeout_sec=attempt_timeout_sec,
+        )
 
 
 def network_policy(mode: NetworkMode) -> NetworkPolicy:
@@ -381,6 +450,9 @@ def fake_environment(
     """Build *environment_class* against *cluster* with fast polling for tests."""
     environment_dir = tmp_path / "task" / "environment"
     environment_dir.mkdir(parents=True, exist_ok=True)
+    cluster.detached_runtime_dir = tmp_path / "pod-root" / "run"
+    cluster.detached_runtime_dir.parent.mkdir(mode=0o700, exist_ok=True)
+    cluster.detached_runtime_dir.mkdir(mode=0o700, exist_ok=True)
     environment = environment_class(
         environment_dir=environment_dir,
         environment_name="task-7",
@@ -403,7 +475,9 @@ def fake_environment(
         ephemeral_storage_limit=ephemeral_storage_limit,
         allow_public_network=allow_public_network,
         cluster_dns_ip=cluster_dns_ip,
-        apis=KubernetesApis(cluster, cluster, cluster.open_exec),
+        apis=KubernetesApis(
+            cluster, cluster, cluster.open_exec, cluster.open_exec_bounded
+        ),
     )
     environment.POLL_INTERVAL_SEC = 0.0
     environment.POLICY_PROBE_INTERVAL_SEC = 0.0
