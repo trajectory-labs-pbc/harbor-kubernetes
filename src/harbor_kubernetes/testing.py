@@ -242,7 +242,7 @@ class FakeCluster:
         self.resource_versions[name] = 1
         self._spec_written(name)
         self.probes = 0
-        return body
+        return {**body, "metadata": {**metadata, "uid": self.policy_uid}}
 
     def _spec_written(self, name: str) -> None:
         if self._cilium_reports_status:
@@ -337,16 +337,23 @@ class FakeCluster:
         self.calls.append(("delete_policy", name))
         return None
 
-    def _denies_egress(self) -> bool:
+    def _denies_egress(self, pod: str) -> bool:
+        metadata = self.pods[pod].metadata
+        assert metadata is not None
+        labels = {
+            **(metadata.labels or {}),
+            "io.kubernetes.pod.namespace": metadata.namespace,
+        }
         return any(
             policy["spec"].get("egressDeny") == [{"toEntities": ["all"]}]
+            and policy["spec"]["endpointSelector"]["matchLabels"].items()
+            <= labels.items()
             for policy in self.policies.values()
         )
 
-    def _answer_probe(self, argv: list[str]) -> tuple[int, bytes, bytes]:
-        del argv
+    def _answer_probe(self, pod: str) -> tuple[int, bytes, bytes]:
         self.probes += 1
-        closed = self._denies_egress() and self.probes > self.egress_closes_after
+        closed = self._denies_egress(pod) and self.probes > self.egress_closes_after
         return 0, (b"CLOSED\n" if closed else b"OPEN\n"), b""
 
     def open_exec(
@@ -356,7 +363,9 @@ class FakeCluster:
         if pod not in self.pods:
             raise _not_found()
         probe = "/dev/tcp/" in command[-1]
-        return FakeExecStream(command, self._answer_probe if probe else None)
+        return FakeExecStream(
+            command, (lambda _: self._answer_probe(pod)) if probe else None
+        )
 
 
 def network_policy(mode: NetworkMode) -> NetworkPolicy:
